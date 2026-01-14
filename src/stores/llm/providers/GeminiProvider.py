@@ -81,7 +81,32 @@ class GeminiProvider(LLMInterface):
                 }
             )
         except Exception as exc:
-            self.logger.exception("Gemini generate_text failed: %s", exc)
+            # Enhanced error logging for Gemini
+            error_type = type(exc).__name__
+            error_msg = str(exc)
+            
+            # Try to extract Gemini-specific error details
+            status_code = None
+            error_code = None
+            retry_delay = None
+            body_preview = ""
+            
+            if hasattr(exc, 'status_code'):
+                status_code = exc.status_code
+            if hasattr(exc, 'error'):
+                if isinstance(exc.error, dict):
+                    error_code = exc.error.get('code', '')
+                    if 'retryDelay' in exc.error:
+                        retry_delay = exc.error['retryDelay']
+                    if 'message' in exc.error:
+                        body_preview = str(exc.error['message'])[:500]
+            elif isinstance(exc, dict):
+                error_code = exc.get('code', '')
+                if 'retryDelay' in exc:
+                    retry_delay = exc['retryDelay']
+            
+            self.logger.error(f"Gemini generate_text failed: provider=GEMINI status={status_code} code={error_code} model={self.generation_model_id} error_type={error_type} retry_delay={retry_delay} error='{error_msg[:300]}' body_preview='{body_preview[:200]}'")
+            self.logger.exception("Gemini generate_text exception details")
             return None
 
         try:

@@ -1,12 +1,17 @@
-from fastapi import FastAPI
-from routes import base, data, nlp
+from fastapi import FastAPI, Request
+from routes import base, data, nlp, debug
 from motor.motor_asyncio import AsyncIOMotorClient
 from helpers.config import get_settings
 from stores.llm.LLMProviderFactory import LLMProviderFactory
 from stores.vectordb.VectorDBProviderFactory import VectorDBProviderFactory
 from stores.llm.templates.template_parser import TemplateParser
+from integrations.pos_client import PosClient
+from middleware.trace_middleware import TraceMiddleware
 
 app = FastAPI()
+
+# Add trace ID middleware
+app.add_middleware(TraceMiddleware)
 
 async def startup_span():
     settings = get_settings()
@@ -36,10 +41,29 @@ async def startup_span():
         default_language=settings.DEFAULT_LANG,
     )
 
+    # POS client (optional - only if POS_BASE_URL is configured)
+    if settings.POS_BASE_URL:
+        import logging
+        logger = logging.getLogger(__name__)
+        logger.info(f"Initializing POS client with URL: {settings.POS_BASE_URL}")
+        app.pos_client = PosClient(
+            base_url=settings.POS_BASE_URL,
+            api_key=getattr(settings, "POS_API_KEY", None),
+            timeout=getattr(settings, "POS_TIMEOUT_SECONDS", 5.0)
+        )
+    else:
+        app.pos_client = None
+        import logging
+        logger = logging.getLogger(__name__)
+        logger.info("POS client not initialized (POS_BASE_URL not configured)")
+
 
 async def shutdown_span():
     app.mongo_conn.close()
     app.vectordb_client.disconnect()
+    # Close POS client if configured
+    if hasattr(app, 'pos_client') and app.pos_client:
+        await app.pos_client.close()
 
 app.on_event("startup")(startup_span)
 app.on_event("shutdown")(shutdown_span)
@@ -47,3 +71,4 @@ app.on_event("shutdown")(shutdown_span)
 app.include_router(base.base_router)
 app.include_router(data.data_router)
 app.include_router(nlp.nlp_router)
+app.include_router(debug.debug_router)

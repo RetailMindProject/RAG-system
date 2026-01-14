@@ -69,7 +69,30 @@ class OpenAIProvider(LLMInterface):
                 temperature = temperature
             )
         except Exception as exc:
-            self.logger.exception("OpenAI generate_text failed: %s", exc)
+            # Enhanced error logging for OpenAI-compatible
+            error_type = type(exc).__name__
+            error_msg = str(exc)
+            
+            status_code = None
+            error_code = None
+            body_preview = ""
+            
+            # Try to extract error details from OpenAI exception
+            if hasattr(exc, 'status_code'):
+                status_code = exc.status_code
+            if hasattr(exc, 'response'):
+                if hasattr(exc.response, 'status_code'):
+                    status_code = exc.response.status_code
+                if hasattr(exc.response, 'text'):
+                    body_preview = str(exc.response.text)[:500]
+            if hasattr(exc, 'code'):
+                error_code = exc.code
+            
+            from helpers.debug_http import safe_url, safe_body_preview
+            api_url_safe = safe_url(str(self.api_url)) if self.api_url else "default"
+            
+            self.logger.error(f"OpenAI generate_text failed: provider=OPENAI status={status_code} code={error_code} model={self.generation_model_id} api_url={api_url_safe} timeout={self.api_timeout} error_type={error_type} error='{error_msg[:300]}' body_preview='{safe_body_preview(body_preview, limit=200)}'")
+            self.logger.exception("OpenAI generate_text exception details")
             return None
 
         if not response or not response.choices or len(response.choices) == 0 or not response.choices[0].message:

@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter, status, Request
+from fastapi import FastAPI, APIRouter, status, Request, HTTPException
 from fastapi.responses import JSONResponse
 from routes.schemes.nlp import PushRequest, SearchRequest
 from models.ProjectModel import ProjectModel
@@ -43,6 +43,7 @@ async def index_project(request: Request, project_id: str, push_request: PushReq
         generation_client=request.app.generation_client,
         embedding_client=request.app.embedding_client,
         template_parser=request.app.template_parser,
+        pos_client=getattr(request.app, 'pos_client', None),
     )
 
     has_records = True
@@ -129,6 +130,7 @@ async def search_index(request: Request, project_id: str, search_request: Search
         generation_client=request.app.generation_client,
         embedding_client=request.app.embedding_client,
         template_parser=request.app.template_parser,
+        pos_client=getattr(request.app, 'pos_client', None),
     )
 
     results = nlp_controller.search_vector_db_collection(
@@ -180,6 +182,45 @@ async def debug_config(request: Request):
 
 @nlp_router.post("/index/answer/{project_id}")
 async def answer_rag(request: Request, project_id: str, search_request: SearchRequest):
+    trace_id = getattr(request.state, 'trace_id', 'unknown')
+    logger.info(f"[TRACE {trace_id}] REQ project_id={project_id} text_len={len(search_request.text)} limit={search_request.limit}")
+    
+    # Require authentication for customer requests
+    from security.customer_auth import get_customer_identity
+    pos_client = getattr(request.app, 'pos_client', None)
+    
+    if not pos_client:
+        return JSONResponse(
+            status_code=500,
+            content={
+                "signal": "rag_answer_error",
+                "message": "POS client not configured"
+            }
+        )
+    
+    try:
+        identity = await get_customer_identity(request, pos_client)
+        user_id = identity.get("userId")
+        
+        if not user_id:
+            return JSONResponse(
+                status_code=401,
+                content={
+                    "signal": "rag_answer_error",
+                    "message": "Invalid user identity"
+                }
+            )
+        
+        logger.info(f"[TRACE {trace_id}] AUTH_SUCCESS user_id={user_id} email={identity.get('email', '')}")
+        
+    except HTTPException as e:
+        return JSONResponse(
+            status_code=e.status_code,
+            content={
+                "signal": "rag_answer_error",
+                "message": e.detail
+            }
+        )
     
     project_model = await ProjectModel.create_instance(
         db_client=request.app.db_client
@@ -194,15 +235,18 @@ async def answer_rag(request: Request, project_id: str, search_request: SearchRe
         generation_client=request.app.generation_client,
         embedding_client=request.app.embedding_client,
         template_parser=request.app.template_parser,
+        pos_client=pos_client,
     )
 
-    answer, full_prompt, chat_history = nlp_controller.answer_rag_question(
-        project=project,
-        query=search_request.text,
+    result = await nlp_controller.answer_customer_question(
+        request=request,
+        project_id=project_id,
+        user_id=user_id,
+        text=search_request.text,
         limit=search_request.limit,
     )
 
-    if not answer:
+    if not result.get("answer"):
         return JSONResponse(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 content={
@@ -211,17 +255,29 @@ async def answer_rag(request: Request, project_id: str, search_request: SearchRe
                         "project_id": project_id,
                         "query": search_request.text,
                         "limit": search_request.limit,
-                        "full_prompt": full_prompt,
-                        "chat_history": chat_history
+                        "data_source": result.get("data_source"),
+                        "full_prompt": result.get("full_prompt"),
+                        "chat_history": result.get("chat_history")
                     }
                 }
         )
     
-    return JSONResponse(
-        content={
-            "signal": ResponseSignal.RAG_ANSWER_SUCCESS.value,
-            "answer": answer,
-            "full_prompt": full_prompt,
-            "chat_history": chat_history
-        }
-    )
+    # Build response with backward compatibility
+    response_content = {
+        "signal": ResponseSignal.RAG_ANSWER_SUCCESS.value,
+        "answer": result.get("answer", ""),
+        "data_source": result.get("data_source", "RAG_DOCS"),
+        "products": result.get("products", []),
+    }
+    
+    # Add optional fields
+    if result.get("confidence_note"):
+        response_content["confidence_note"] = result.get("confidence_note")
+    
+    # Keep existing fields for backward compatibility
+    if result.get("full_prompt"):
+        response_content["full_prompt"] = result.get("full_prompt")
+    if result.get("chat_history"):
+        response_content["chat_history"] = result.get("chat_history")
+    
+    return JSONResponse(content=response_content)
