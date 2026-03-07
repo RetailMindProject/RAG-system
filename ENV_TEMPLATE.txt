@@ -1,0 +1,79 @@
+# ============================================
+# Mini RAG App - Environment Variables Template
+# Copy this to .env and fill in your values
+# ============================================
+
+# Application Info (Required)
+APP_NAME=mini-rag-app
+APP_VERSION=1.0.0
+
+# ============================================
+# LLM Provider Configuration (Required)
+# ============================================
+
+# Generation Backend: OPENAI, COHERE, or GEMINI
+GENERATION_BACKEND=OPENAI
+
+# Embedding Backend: OPENAI, COHERE, or GEMINI
+EMBEDDING_BACKEND=OPENAI
+
+# OpenAI Configuration (Required if using OpenAI)
+OPENAI_API_KEY=your-openai-api-key-here
+OPENAI_API_URL=
+OPENAI_API_TIMEOUT=30
+
+# Cohere Configuration (Required if using Cohere)
+COHERE_API_KEY=
+
+# Google/Gemini Configuration (Required if using Gemini)
+GOOGLE_API_KEY=
+
+# Model Configuration (Required)
+GENERATION_MODEL_ID=gpt-3.5-turbo
+EMBEDDING_MODEL_ID=text-embedding-ada-002
+EMBEDDING_MODEL_SIZE=1536
+
+# Generation Defaults (Optional)
+INPUT_DAFAULT_MAX_CHARACTERS=1000
+GENERATION_DAFAULT_MAX_TOKENS=1000
+GENERATION_DAFAULT_TEMPERATURE=0.1
+
+# ============================================
+# Database Configuration (Required)
+# ============================================
+
+MONGODB_URL=mongodb://localhost:27017
+MONGODB_DATABASE=mini_rag_db
+
+# ============================================
+# Vector Database Configuration (Required)
+# ============================================
+
+VECTOR_DB_BACKEND=QDRANT
+VECTOR_DB_PATH=qdrant_db
+VECTOR_DB_DISTANCE_METHOD=cosine
+
+# ============================================
+# File Upload Configuration (Required)
+# ============================================
+
+FILE_ALLOWED_TYPES=["text/plain", "application/pdf"]
+FILE_MAX_SIZE=10
+FILE_DEFAULT_CHUNK_SIZE=1048576
+
+# ============================================
+# POS API Configuration (Optional - for Hybrid Assistant)
+# ============================================
+
+POS_BASE_URL=https://your-pos-api.com
+POS_API_KEY=
+POS_TIMEOUT_SECONDS=5.0
+
+# ============================================
+# Language Configuration (Optional)
+# ============================================
+
+PRIMARY_LANG=en
+DEFAULT_LANG=en
+
+

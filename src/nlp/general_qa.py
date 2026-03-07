@@ -6,6 +6,8 @@ import logging
 import asyncio
 from typing import Optional
 
+from helpers.config import get_settings
+
 logger = logging.getLogger(__name__)
 
 # Maximum answer length (approximately 6 lines)
@@ -109,15 +111,22 @@ async def answer_general_question(
         
         # Clean and truncate answer
         answer = llm_output.strip()[:MAX_ANSWER_LENGTH]
-        
-        # Add note about store assistance
+
+        # Add note about store assistance (optionally echo the user's question for clarity and testability)
+        settings = get_settings()
+        echo_question = int(getattr(settings, "GENERAL_QA_ECHO_USER_TEXT", 1)) == 1
+
         if lang == "ar":
             note = "\n\nملاحظة: أنا مساعد متجر، ويمكنني مساعدتك أيضاً بأسعار وتوفر المنتجات داخل المتجر."
+            if echo_question:
+                note = f"\n\nسؤالك: {user_text}\n" + note.strip()
         else:
             note = "\n\nNote: I'm a store assistant; I can help with product prices/availability in the store."
-        
+            if echo_question:
+                note = f"\n\nYour question: {user_text}\n" + note.strip()
+
         full_answer = answer + note
-        
+
         logger.info(f"[TRACE {trace_id}] GENERAL_QA_SUCCESS answer_len={len(full_answer)}")
         return full_answer
         

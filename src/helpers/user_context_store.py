@@ -1,103 +1,141 @@
 """
-User-scoped context store with TTL cache.
-Keyed by (project_id, user_id) for 15 minutes.
+Backward-compatible user-scoped context store API.
+
+Historically this module was in-memory only. It now delegates to a ContextStore
+implementation:
+- Redis (shared/persistent) when `REDIS_URL` is configured
+- In-memory fallback when Redis is not configured/available
+
+Public function signatures are preserved to avoid breaking existing callers/tests.
 """
-import time
+
 import logging
+import time
 from typing import Dict, Optional, Any
+
+from helpers.context_store import get_context_store_bundle
+from helpers.config import get_settings
 
 logger = logging.getLogger(__name__)
 
-# In-memory context store
-# Key: (project_id, user_id), Value: (context_dict, expires_at)
-_context_store: Dict[tuple, tuple] = {}
-_context_ttl = 15 * 60  # 15 minutes in seconds
+# Local in-process mirror for immediate read-after-write.
+# This preserves historical behavior (sync set/get) while still persisting to Redis
+# when configured. Key: (project_id, user_id) -> (ctx, expires_at)
+_local_store: Dict[tuple, tuple] = {}
+
+# Backward-compat test hooks: some legacy tests import these symbols directly.
+# Expose the local mirror under the old names.
+_context_store = _local_store
+_context_ttl = 15 * 60
+
+
+def _local_ttl_seconds() -> int:
+    settings = get_settings()
+    return int(getattr(settings, "CONTEXT_TTL_SECONDS", 15 * 60))
+
+
+def _local_set(project_id: str, user_id: int, ctx: Dict[str, Any]) -> None:
+    key = (project_id, int(user_id))
+    exp = time.time() + _local_ttl_seconds()
+    # shallow copy to avoid external mutation
+    _local_store[key] = (dict(ctx or {}), exp)
+
+
+def _local_get(project_id: str, user_id: int) -> Optional[Dict[str, Any]]:
+    key = (project_id, int(user_id))
+    item = _local_store.get(key)
+    if not item:
+        return None
+    ctx, exp = item
+    if time.time() >= exp:
+        _local_store.pop(key, None)
+        return None
+    return dict(ctx)
+
+
+def _local_clear(project_id: str, user_id: int) -> None:
+    _local_store.pop((project_id, int(user_id)), None)
+
+
+def cleanup_expired_contexts() -> None:
+    """Clean up local mirror (Redis uses TTL)."""
+    now = time.time()
+    expired = [k for k, (_, exp) in _local_store.items() if exp <= now]
+    for k in expired:
+        _local_store.pop(k, None)
 
 
 def set_context(project_id: str, user_id: int, ctx: Dict[str, Any]) -> None:
     """
     Set user context for a project.
-    
-    Args:
-        project_id: Project identifier
-        user_id: User ID from JWT introspection
-        ctx: Context dictionary with fields:
-            - last_route: "POS_LIVE" | "RAG_DOCS" | "LLM_GENERAL"
-            - last_pos_query: str (optional)
-            - last_pos_results: list[dict] (optional, top 5 products)
-            - last_entities: list[str] (optional)
-            - updated_at: float (timestamp)
+
+    NOTE: This function is sync for backward compatibility; it schedules an async write.
     """
-    key = (project_id, user_id)
-    expires_at = time.time() + _context_ttl
-    
-    # Ensure required fields
-    ctx["updated_at"] = time.time()
-    
-    _context_store[key] = (ctx, expires_at)
-    logger.debug(f"Context saved for project_id={project_id}, user_id={user_id}, route={ctx.get('last_route')}")
+    # Always write to local mirror synchronously for deterministic behavior and tests.
+    _local_set(project_id, int(user_id), ctx)
+
+    bundle = get_context_store_bundle()
+    try:
+        import asyncio
+
+        loop = asyncio.get_event_loop()
+        if loop.is_running():
+            loop.create_task(bundle.primary.set(project_id, int(user_id), ctx))
+        else:
+            loop.run_until_complete(bundle.primary.set(project_id, int(user_id), ctx))
+    except Exception:
+        # If we can't persist (e.g., already in an event loop in sync context),
+        # the local mirror still provides correct behavior.
+        logger.debug("set_context persist failed; local mirror still set")
 
 
 def get_context(project_id: str, user_id: int) -> Optional[Dict[str, Any]]:
     """
     Get user context for a project.
-    
-    Args:
-        project_id: Project identifier
-        user_id: User ID from JWT introspection
-    
-    Returns:
-        Context dictionary or None if not found/expired
+
+    NOTE: Sync wrapper for backward compatibility.
     """
-    key = (project_id, user_id)
-    
-    if key not in _context_store:
+    # Prefer local mirror for immediate follow-up behavior.
+    local = _local_get(project_id, int(user_id))
+    if local is not None:
+        return local
+
+    bundle = get_context_store_bundle()
+    try:
+        import asyncio
+
+        loop = asyncio.get_event_loop()
+        if loop.is_running():
+            ctx = asyncio.run_coroutine_threadsafe(
+                bundle.primary.get(project_id, int(user_id)), loop
+            ).result(timeout=0.25)
+        else:
+            ctx = loop.run_until_complete(bundle.primary.get(project_id, int(user_id)))
+
+        if ctx is not None:
+            _local_set(project_id, int(user_id), ctx)
+        return ctx
+    except Exception:
         return None
-    
-    ctx, expires_at = _context_store[key]
-    
-    # Check if expired
-    if time.time() >= expires_at:
-        del _context_store[key]
-        logger.debug(f"Context expired for project_id={project_id}, user_id={user_id}")
-        return None
-    
-    logger.debug(f"Context retrieved for project_id={project_id}, user_id={user_id}, route={ctx.get('last_route')}")
-    return ctx
 
 
 def clear_context(project_id: str, user_id: int) -> None:
-    """
-    Clear user context for a project.
-    
-    Args:
-        project_id: Project identifier
-        user_id: User ID from JWT introspection
-    """
-    key = (project_id, user_id)
-    if key in _context_store:
-        del _context_store[key]
-        logger.debug(f"Context cleared for project_id={project_id}, user_id={user_id}")
+    """Clear user context for a project."""
+    _local_clear(project_id, int(user_id))
+    bundle = get_context_store_bundle()
+    try:
+        import asyncio
 
+        loop = asyncio.get_event_loop()
+        if loop.is_running():
+            loop.create_task(bundle.primary.clear(project_id, int(user_id)))
+        else:
+            loop.run_until_complete(bundle.primary.clear(project_id, int(user_id)))
+    except Exception:
+        try:
+            import asyncio
 
-def cleanup_expired_contexts() -> None:
-    """Clean up expired context entries."""
-    current_time = time.time()
-    expired_keys = [
-        key for key, (_, exp_at) in _context_store.items()
-        if exp_at < current_time
-    ]
-    for key in expired_keys:
-        del _context_store[key]
-    
-    if expired_keys:
-        logger.debug(f"Cleaned up {len(expired_keys)} expired context entries")
-
-
-# Periodic cleanup (call this from a background task if needed)
-# For now, cleanup happens on-demand when store size > 1000
-def _auto_cleanup_if_needed():
-    """Auto-cleanup if store is too large."""
-    if len(_context_store) > 1000:
-        cleanup_expired_contexts()
+            asyncio.run(bundle.fallback.clear(project_id, int(user_id)))
+        except Exception:
+            pass
 

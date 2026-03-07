@@ -4,6 +4,7 @@ Handles product search, details, and availability queries.
 """
 import httpx
 import logging
+import asyncio
 from typing import Dict, Optional, List, Any
 from time import time
 
@@ -106,6 +107,11 @@ class PosClient:
             "available": bool(product.get("available", False))
         }
         return normalized
+
+    async def _maybe_await(self, value):
+        if asyncio.iscoroutine(value):
+            return await value
+        return value
     
     async def search_products(self, query: str, limit: int = 10, trace_id: str = "unknown") -> Dict[str, Any]:
         """
@@ -152,8 +158,8 @@ class PosClient:
             if "query=" not in request_url:
                 self.logger.error(f"[TRACE {trace_id}] POS_WARNING query_param_missing url={safe_url(request_url)} params={params}")
             
-            response.raise_for_status()
-            data = response.json()
+            await self._maybe_await(response.raise_for_status())
+            data = await self._maybe_await(response.json())
             
             # Normalize products (POS v2 guarantees only active products in response)
             items = data.get("items", [])
@@ -234,8 +240,8 @@ class PosClient:
                 self.logger.warning(f"Product not found: id={product_id}")
                 return None
             
-            response.raise_for_status()
-            data = response.json()
+            await self._maybe_await(response.raise_for_status())
+            data = await self._maybe_await(response.json())
             normalized = self._normalize_product(data)
             
             self.logger.info(f"Product retrieved: {normalized['name']}")
@@ -302,8 +308,8 @@ class PosClient:
                 self.logger.warning(f"[TRACE {trace_id}] INTROSPECT_INVALID status={response.status_code}")
                 return {"valid": False}
             
-            response.raise_for_status()
-            data = response.json()
+            await self._maybe_await(response.raise_for_status())
+            data = await self._maybe_await(response.json())
             
             # Validate response structure
             if not isinstance(data, dict):
@@ -382,8 +388,8 @@ class PosClient:
                 self.logger.warning(f"Product not found for availability: id={product_id}")
                 return {"id": str(product_id), "available": False}
             
-            response.raise_for_status()
-            data = response.json()
+            await self._maybe_await(response.raise_for_status())
+            data = await self._maybe_await(response.json())
             
             result = {
                 "id": str(data.get("id", product_id)),
@@ -434,8 +440,8 @@ class PosClient:
             latency_ms = (time() - start_time) * 1000
             self.logger.info(f"POS suggestions completed in {latency_ms:.1f}ms, status={response.status_code}")
             
-            response.raise_for_status()
-            return response.json()
+            await self._maybe_await(response.raise_for_status())
+            return await self._maybe_await(response.json())
             
         except httpx.TimeoutException:
             self.logger.error(f"POS API timeout after {self.timeout}s for suggestions: {query}")

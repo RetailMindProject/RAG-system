@@ -3,8 +3,10 @@ from fastapi.responses import JSONResponse
 from routes.schemes.nlp import PushRequest, SearchRequest
 from models.ProjectModel import ProjectModel
 from models.ChunkModel import ChunkModel
-from controllers import NLPController
+from controllers.NLPController import NLPController
 from models import ResponseSignal
+from helpers.rate_limiter import check_rate_limit
+from helpers.config import get_settings
 
 import logging
 
@@ -185,6 +187,47 @@ async def answer_rag(request: Request, project_id: str, search_request: SearchRe
     trace_id = getattr(request.state, 'trace_id', 'unknown')
     logger.info(f"[TRACE {trace_id}] REQ project_id={project_id} text_len={len(search_request.text)} limit={search_request.limit}")
     
+    # Rate limiting
+    settings = get_settings()
+    if getattr(settings, 'RATE_LIMIT_ENABLED', 1) == 1:
+        # Get user_id for rate limit key (will be available after auth)
+        # For now, use IP as fallback
+        client_ip = request.client.host if request.client else "unknown"
+        rate_limit_key = f"ip:{client_ip}:{project_id}"
+        
+        # Check rate limit (will update key with user_id after auth)
+        max_requests = getattr(settings, 'RATE_LIMIT_REQUESTS_PER_MINUTE', 30)
+        burst = getattr(settings, 'RATE_LIMIT_BURST', 5)
+        max_total = max_requests + burst
+        use_redis = bool(getattr(settings, 'REDIS_URL', None))
+        
+        allowed, retry_after = await check_rate_limit(
+            rate_limit_key,
+            max_requests=max_total,
+            window_seconds=60,
+            use_redis=use_redis
+        )
+        
+        if not allowed:
+            logger.warning(f"[TRACE {trace_id}] RATE_LIMIT_EXCEEDED key={rate_limit_key} retry_after={retry_after}")
+            # Detect language for error message
+            from nlp.language_detector import detect_language
+            language = detect_language(search_request.text)
+            
+            if language == "ar":
+                error_msg = f"تم تجاوز الحد المسموح من الطلبات. يرجى المحاولة بعد {retry_after} ثانية."
+            else:
+                error_msg = f"Rate limit exceeded. Please try again after {retry_after} seconds."
+            
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "signal": "rate_limit_exceeded",
+                    "message": error_msg,
+                    "retry_after": retry_after
+                }
+            )
+    
     # Require authentication for customer requests
     from security.customer_auth import get_customer_identity
     pos_client = getattr(request.app, 'pos_client', None)
@@ -212,6 +255,13 @@ async def answer_rag(request: Request, project_id: str, search_request: SearchRe
             )
         
         logger.info(f"[TRACE {trace_id}] AUTH_SUCCESS user_id={user_id} email={identity.get('email', '')}")
+        
+        # Update rate limit key with user_id (more accurate than IP)
+        if getattr(settings, 'RATE_LIMIT_ENABLED', 1) == 1:
+            rate_limit_key = f"user:{user_id}:{project_id}"
+            # Re-check with user-based key (don't double-count, just update tracking)
+            # Note: This is a simplified approach; in production, you might want to
+            # transfer the count from IP-based to user-based key
         
     except HTTPException as e:
         return JSONResponse(
@@ -262,7 +312,7 @@ async def answer_rag(request: Request, project_id: str, search_request: SearchRe
                 }
         )
     
-    # Build response with backward compatibility
+    # Build response - customer-facing only (no debug fields)
     response_content = {
         "signal": ResponseSignal.RAG_ANSWER_SUCCESS.value,
         "answer": result.get("answer", ""),
@@ -274,10 +324,7 @@ async def answer_rag(request: Request, project_id: str, search_request: SearchRe
     if result.get("confidence_note"):
         response_content["confidence_note"] = result.get("confidence_note")
     
-    # Keep existing fields for backward compatibility
-    if result.get("full_prompt"):
-        response_content["full_prompt"] = result.get("full_prompt")
-    if result.get("chat_history"):
-        response_content["chat_history"] = result.get("chat_history")
+    # Note: full_prompt and chat_history are NOT included in customer responses
+    # They are only used internally for debugging/logging
     
     return JSONResponse(content=response_content)

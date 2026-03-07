@@ -14,6 +14,8 @@ system_prompt = Template("\n".join([
     "You have to generate response in the same language as the user's query.",
     "Be polite and respectful to the user.",
     "Be precise and concise in your response. Avoid unnecessary information.",
+    "IMPORTANT: Do NOT mention document numbers, sources, citations, or any technical details in your answer.",
+    "Provide only a clean, customer-friendly answer without any references to documents or sources.",
 ]))
 
 #### Document ####
@@ -27,5 +29,6 @@ document_prompt = Template(
 #### Footer ####
 footer_prompt = Template("\n".join([
     "If the documents are helpful, rely on them. Otherwise, use your general knowledge.",
+    "Provide a clean answer without mentioning document numbers, sources, or citations.",
     "## Answer:",
 ]))

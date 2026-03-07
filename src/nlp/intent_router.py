@@ -19,7 +19,9 @@ PRICE_KEYWORDS = [
 AVAILABILITY_KEYWORDS = [
     # English
     "available", "availability", "in stock", "out of stock", "stock",
-    "have", "has", "carry", "carries", "sell", "sells",
+    # NOTE: Avoid overly broad verbs like "have/has" because they incorrectly
+    # route general questions (e.g., "I have a cracked phone screen") to POS.
+    "carry", "carries", "sell", "sells",
     "unavailable", "not available", "discontinued",
     # Arabic
     "متوفر", "موجود", "غير متوفر", "نفد", "نفذ", "عندكم", "عندك",

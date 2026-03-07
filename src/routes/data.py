@@ -2,7 +2,9 @@ from fastapi import FastAPI, APIRouter, Depends, UploadFile, status, Request
 from fastapi.responses import JSONResponse
 import os
 from helpers.config import get_settings, Settings
-from controllers import DataController, ProjectController, ProcessController
+from controllers.DataController import DataController
+from controllers.ProjectController import ProjectController
+from controllers.ProcessController import ProcessController
 import aiofiles
 from models import ResponseSignal
 import logging

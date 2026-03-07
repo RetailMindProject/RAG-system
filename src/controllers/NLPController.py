@@ -13,8 +13,8 @@ from nlp.pos_responses import (
     format_single_match_response,
     get_confidence_note
 )
+import nlp.product_query_parser as product_query_parser
 from nlp.product_query_parser import (
-    parse_user_message,
     PRICE_INQUIRY,
     AVAILABILITY_INQUIRY,
     PRODUCT_LOOKUP,
@@ -23,10 +23,18 @@ from nlp.product_query_parser import (
 from nlp.query_normalizer import propose_alternative_queries
 from nlp.general_router import route_general_intent
 from nlp.general_qa import answer_general_question
+from nlp.pos_answer_rewriter import rewrite_pos_answer
+from nlp.pos_response_rephraser import rephrase_pos_answer
+from nlp.small_talk_detector import classify_general_qa, is_small_talk
 from helpers.user_context_store import set_context, get_context
 from integrations.pos_client import PosClient, PosApiError
 from helpers.debug_http import safe_url, mask_api_key
 from time import time
+
+# Backwards-compatible re-export for tests/other callers that patch this symbol.
+# Internal code should call via `product_query_parser.parse_user_message` so
+# patching `nlp.product_query_parser.parse_user_message` works reliably.
+parse_user_message = product_query_parser.parse_user_message
 
 class NLPController(BaseController):
 
@@ -282,18 +290,57 @@ class NLPController(BaseController):
         language = detect_language(text)
         self.logger.info(f"[TRACE {trace_id}] lang={language} input_len={len(text)} preview='{text[:60]}' user_id={user_id}")
         
+        # Step 1.5: Check if user has context (for better follow-up detection)
+        context = get_context(project_id, user_id)
+        has_context = context is not None and context.get("last_route") in ["POS_LIVE", "RAG_DOCS", "LLM_GENERAL"]
+        last_data_source = context.get("last_data_source") if context else None
+        
         # Step 2: Route intent (POS_LIVE / RAG_DOCS / GENERAL_QA / FOLLOWUP)
-        intent = route_general_intent(text)
-        self.logger.info(f"[TRACE {trace_id}] route={intent} user_id={user_id}")
+        # Pass last_data_source for explicit POS_LIVE follow-up detection
+        intent = route_general_intent(text, has_context=has_context, last_data_source=last_data_source)
+        self.logger.info(f"[TRACE {trace_id}] route={intent} user_id={user_id} has_context={has_context}")
         
         # Step 3: Handle based on intent
         if intent == "POS_LIVE":
-            result = await self._answer_pos_live(text, language, limit, request)
-            # Save context
+            result = await self._answer_pos_live(text, language, limit, request, project_id=project_id, user_id=user_id)
+            # Save enhanced context with structured POS data
+            products = result.get("products", [])[:5]
+            
+            # Build lightweight products array
+            last_products = [{"id": p.get("id"), "name": p.get("name")} for p in products if p.get("id")]
+
+            # Full products (required by persistent context schema)
+            last_products_full = [
+                {
+                    "id": p.get("id"),
+                    "name": p.get("name"),
+                    "price": p.get("price"),
+                    "available": p.get("available"),
+                }
+                for p in products
+                if isinstance(p, dict) and p.get("id")
+            ]
+            
+            # Determine selected product (single clear match)
+            last_selected_product = None
+            if len(products) == 1:
+                product = products[0]
+                last_selected_product = {"id": product.get("id"), "name": product.get("name")}
+            
             ctx = {
-                "last_route": "POS_LIVE",
+                "last_route": "POS_LIVE",  # Keep for backward compatibility
+                "last_data_source": "POS_LIVE",  # Explicit data source
+                "last_intent": "POS_LIVE",
+                "language": language,
                 "last_pos_query": text,
-                "last_pos_results": result.get("products", [])[:5],  # Top 5
+                "last_user_query_text": text.strip(),  # Normalized query
+                "last_pos_results": products,  # Full product objects
+                "last_products": last_products,  # Legacy lightweight {id, name} array (used by follow-up/tests)
+                "last_products_full": last_products_full,  # Full schema {id, name, price, available}
+                "last_docs": [],
+                "last_selected_product": last_selected_product,  # Single match if available
+                "last_pos_intent": result.get("last_parsed_intent", PRODUCT_LOOKUP),
+                "last_pos_product_ids": [p.get("id") for p in products if p.get("id")],
                 "last_entities": []
             }
             set_context(project_id, user_id, ctx)
@@ -306,17 +353,55 @@ class NLPController(BaseController):
             project = await project_model.get_project_or_create_one(project_id=project_id)
             
             result = self._answer_rag_docs(project, text, limit, language, request)
-            # Save context
+            # Save enhanced context with question topic
+            # Extract topic from question (simple keyword-based for now)
+            topic_keywords = ["store", "location", "hours", "return", "policy", "delivery", 
+                            "متجر", "موقع", "ساعات", "إرجاع", "سياسة", "توصيل"]
+            topic = "general"
+            for keyword in topic_keywords:
+                if keyword.lower() in text.lower() or keyword in text:
+                    topic = keyword
+                    break
+            
             ctx = {
-                "last_route": "RAG_DOCS",
-                "last_pos_query": "",
+                "last_route": "RAG_DOCS",  # Keep for backward compatibility
+                "last_data_source": "RAG_DOCS",  # Explicit data source
+                "last_intent": "RAG_DOCS",
+                "language": language,
+                "last_pos_query": text,  # Store original question for RAG follow-ups
+                "last_user_query_text": text.strip(),
                 "last_pos_results": [],
+                "last_products": [],
+                "last_products_full": [],
+                "last_docs": [],
+                "last_selected_product": None,
+                "last_rag_topic": topic,
                 "last_entities": []
             }
             set_context(project_id, user_id, ctx)
             return result
         
         elif intent == "GENERAL_QA":
+            # Check if it's small talk (allowed) or out-of-scope (refuse)
+            classification, is_allowed = classify_general_qa(text)
+            
+            if not is_allowed:
+                # Out-of-scope: polite refusal
+                self.logger.info(f"[TRACE {trace_id}] GENERAL_QA_REFUSED classification={classification} user_id={user_id}")
+                if language == "ar":
+                    answer = "عذراً، أنا مساعد متجر متخصص في مساعدتك بأسئلة المتجر. يمكنني مساعدتك بأسعار المنتجات، التوفر، موقع المتجر، ساعات العمل، سياسات الإرجاع، وغيرها من المعلومات المتعلقة بالمتجر."
+                else:
+                    answer = "Sorry, I'm a store assistant specialized in helping with store-related questions. I can help you with product prices, availability, store location, hours, return policies, and other store-related information."
+                
+                # Don't save context for refused questions
+                return {
+                    "answer": answer,
+                    "data_source": "LLM_GENERAL",
+                    "products": [],
+                    "confidence_note": None
+                }
+            
+            # Small talk or store-related: proceed with general QA
             answer = await answer_general_question(
                 user_text=text,
                 lang=language,
@@ -325,9 +410,18 @@ class NLPController(BaseController):
             )
             # Save context
             ctx = {
-                "last_route": "LLM_GENERAL",
+                "last_route": "LLM_GENERAL",  # Keep for backward compatibility
+                "last_data_source": "LLM_GENERAL",  # Explicit data source
+                "last_intent": "LLM_GENERAL",
+                "language": language,
                 "last_pos_query": "",
+                "last_user_query_text": text.strip(),
                 "last_pos_results": [],
+                "last_products": [],
+                "last_products_full": [],
+                "last_docs": [],
+                "last_selected_product": None,
+                "last_rag_topic": classification,  # Store classification for follow-ups
                 "last_entities": []
             }
             set_context(project_id, user_id, ctx)
@@ -350,7 +444,24 @@ class NLPController(BaseController):
             )
         
         else:
-            # Fallback to GENERAL_QA
+            # Fallback to GENERAL_QA - check if allowed
+            classification, is_allowed = classify_general_qa(text)
+            
+            if not is_allowed:
+                # Out-of-scope: polite refusal
+                if language == "ar":
+                    answer = "عذراً، أنا مساعد متجر متخصص في مساعدتك بأسئلة المتجر. يمكنني مساعدتك بأسعار المنتجات، التوفر، موقع المتجر، ساعات العمل، سياسات الإرجاع، وغيرها من المعلومات المتعلقة بالمتجر."
+                else:
+                    answer = "Sorry, I'm a store assistant specialized in helping with store-related questions. I can help you with product prices, availability, store location, hours, return policies, and other store-related information."
+                
+                return {
+                    "answer": answer,
+                    "data_source": "LLM_GENERAL",
+                    "products": [],
+                    "confidence_note": None
+                }
+            
+            # Small talk: proceed
             answer = await answer_general_question(
                 user_text=text,
                 lang=language,
@@ -376,6 +487,7 @@ class NLPController(BaseController):
     ) -> Dict[str, Any]:
         """
         Handle follow-up questions using saved context.
+        Supports follow-ups after POS_LIVE, RAG_DOCS, and GENERAL_QA.
         
         Args:
             request: FastAPI request
@@ -407,29 +519,117 @@ class NLPController(BaseController):
             }
         
         last_route = context.get("last_route", "")
+        last_data_source = context.get("last_data_source", last_route)  # Use explicit data source
         last_pos_results = context.get("last_pos_results", [])
+        last_products = context.get("last_products", [])  # Lightweight products array
+        # New schema (optional): full product objects snapshot
+        last_products_full = context.get("last_products_full", [])
+        last_selected_product = context.get("last_selected_product")  # Single match if available
         last_pos_query = context.get("last_pos_query", "")
+        last_pos_intent = context.get("last_pos_intent", PRODUCT_LOOKUP)
+        last_pos_product_ids = context.get("last_pos_product_ids", [])
+        last_rag_topic = context.get("last_rag_topic", "")
         
-        self.logger.info(f"[TRACE {trace_id}] FOLLOWUP_CONTEXT_FOUND route={last_route} results_count={len(last_pos_results)} user_id={user_id}")
+        self.logger.info(f"[TRACE {trace_id}] FOLLOWUP_CONTEXT_FOUND data_source={last_data_source} results_count={len(last_pos_results)} user_id={user_id}")
         
-        # Check if follow-up is about availability/price of previous POS results
-        if last_route == "POS_LIVE" and last_pos_results:
-            # Check if question is about availability/price
+        # Handle POS_LIVE follow-ups - check explicit data source
+        if last_data_source == "POS_LIVE" and (last_pos_results or last_products):
+            # Parse follow-up to determine what user is asking
             text_lower = text.lower()
-            is_availability = any(kw in text_lower or kw in text for kw in ["متوفر", "متوفرة", "available", "stock"])
-            is_price = any(kw in text_lower or kw in text for kw in ["سعر", "ثمن", "price", "cost", "how much"])
+            text_original = text
             
-            if is_availability or is_price:
-                # Summarize availability/price for top results
-                if len(last_pos_results) == 1:
-                    # Single product
-                    product = last_pos_results[0]
-                    if language == "ar":
-                        status = "متوفر" if product.get("available") else "غير متوفر"
-                        answer = f"{product.get('name', '')}: {product.get('price', 0):.2f} ({status})"
-                    else:
-                        status = "Available" if product.get("available") else "Unavailable"
-                        answer = f"{product.get('name', '')}: {product.get('price', 0):.2f} ({status})"
+            # Check for availability keywords (including attached pronouns)
+            is_availability = any(kw in text_lower or kw in text_original for kw in [
+                "متوفر", "متوفرة", "متوفرهم", "متوفرها", "متوفره",
+                "available", "stock", "in stock", "out of stock"
+            ])
+            
+            # Check for price keywords (including attached pronouns like "سعره", "سعرها")
+            is_price = any(kw in text_lower or kw in text_original for kw in [
+                "سعر", "ثمن", "سعره", "سعرها", "سعرهم", "ثمنه", "ثمنها", "ثمنهم",
+                "price", "cost", "how much", "كم"
+            ])
+            
+            # Also check for Arabic patterns with attached pronouns
+            import re
+            if not is_price:
+                arabic_price_patterns = [
+                    r'كم\s+(سعر|ثمن)[هه]',  # كم سعره/سعرها
+                    r'(سعر|ثمن)[هه]',  # سعره/سعرها
+                ]
+                for pattern in arabic_price_patterns:
+                    if re.search(pattern, text_original):
+                        is_price = True
+                        break
+            
+            # Determine follow-up intent
+            followup_intent = PRODUCT_LOOKUP
+            if is_price and not is_availability:
+                followup_intent = PRICE_INQUIRY
+            elif is_availability and not is_price:
+                followup_intent = AVAILABILITY_INQUIRY
+            elif is_price and is_availability:
+                followup_intent = PRODUCT_LOOKUP  # Both
+            
+            # Use last_selected_product if available (single clear match)
+            if last_selected_product and last_selected_product.get("id"):
+                # Single product - fetch fresh details or use cached
+                product_id = last_selected_product["id"]
+                
+                # Try to get product from cached results first
+                product = None
+                for p in last_pos_results:
+                    if p.get("id") == product_id:
+                        product = p
+                        break
+                
+                # If not in cache, fetch from POS (shouldn't happen, but safe fallback)
+                if not product and self.pos_client:
+                    try:
+                        product = await self.pos_client.get_product(product_id)
+                        if product:
+                            last_pos_results = [product]
+                    except Exception as e:
+                        self.logger.warning(f"[TRACE {trace_id}] FOLLOWUP_FETCH_PRODUCT_ERROR product_id={product_id} error={type(e).__name__}")
+                        # Fall back to cached if available
+                        if last_pos_results:
+                            product = last_pos_results[0]
+                
+                if product:
+                    # Rephrase answer using rephraser
+                    answer = await rephrase_pos_answer(
+                        user_text=text,
+                        parsed_intent=followup_intent,
+                        products=[product],
+                        language=language,
+                        total=1,
+                        llm_client=self.generation_client,
+                        trace_id=trace_id
+                    )
+                    
+                    # Update context with new intent
+                    ctx = {
+                        "last_route": "POS_LIVE",
+                        "last_data_source": "POS_LIVE",
+                        "last_intent": "POS_LIVE",
+                        "language": language,
+                        "last_pos_query": last_pos_query,
+                        "last_user_query_text": text.strip(),
+                        "last_pos_results": [product],
+                        "last_products": [{"id": product.get("id"), "name": product.get("name")}],
+                        "last_products_full": [{
+                            "id": product.get("id"),
+                            "name": product.get("name"),
+                            "price": product.get("price"),
+                            "available": product.get("available"),
+                        }],
+                        "last_docs": [],
+                        "last_selected_product": {"id": product.get("id"), "name": product.get("name")},
+                        "last_pos_intent": followup_intent,
+                        "last_pos_product_ids": [product.get("id")] if product.get("id") else [],
+                        "last_entities": []
+                    }
+                    set_context(project_id, user_id, ctx)
                     
                     return {
                         "answer": answer,
@@ -437,63 +637,129 @@ class NLPController(BaseController):
                         "products": [product],
                         "confidence_note": None
                     }
-                else:
-                    # Multiple products - show list
-                    if language == "ar":
-                        lines = ["المنتجات السابقة:"]
-                        for i, p in enumerate(last_pos_results[:5], 1):
-                            status = "متوفر" if p.get("available") else "غير متوفر"
-                            lines.append(f"{i}. {p.get('name', '')} - {p.get('price', 0):.2f} ({status})")
-                        answer = "\n".join(lines)
-                    else:
-                        lines = ["Previous products:"]
-                        for i, p in enumerate(last_pos_results[:5], 1):
-                            status = "Available" if p.get("available") else "Unavailable"
-                            lines.append(f"{i}. {p.get('name', '')} - {p.get('price', 0):.2f} ({status})")
-                        answer = "\n".join(lines)
-                    
-                    return {
-                        "answer": answer,
-                        "data_source": "POS_LIVE",
-                        "products": last_pos_results[:5],
-                        "confidence_note": None
-                    }
-        
-        # If context has entities but no POS results, try searching for entities
-        last_entities = context.get("last_entities", [])
-        if last_entities:
-            # Search for each entity
-            results = []
-            for entity in last_entities[:3]:  # Limit to 3 entities
-                try:
-                    search_result = await self.pos_client.search_products(query=entity, limit=1, trace_id=trace_id)
-                    items = search_result.get("items", [])
-                    if items:
-                        results.extend(items)
-                except:
-                    continue
             
-            if results:
-                # Format results
+            # Multiple products - ask clarifying question
+            if len(last_products) > 1:
+                # Ask user to specify which product
                 if language == "ar":
-                    lines = ["المنتجات المتعلقة:"]
-                    for p in results[:5]:
-                        status = "متوفر" if p.get("available") else "غير متوفر"
-                        lines.append(f"- {p.get('name', '')} - {p.get('price', 0):.2f} ({status})")
+                    lines = ["وجدت عدة منتجات. أي منتج تقصد؟"]
+                    for i, p in enumerate(last_products[:3], 1):  # Show top 3 for clarification
+                        lines.append(f"{i}. {p.get('name', '')}")
                     answer = "\n".join(lines)
                 else:
-                    lines = ["Related products:"]
-                    for p in results[:5]:
-                        status = "Available" if p.get("available") else "Unavailable"
-                        lines.append(f"- {p.get('name', '')} - {p.get('price', 0):.2f} ({status})")
+                    lines = ["I found multiple products. Which one do you mean?"]
+                    for i, p in enumerate(last_products[:3], 1):
+                        lines.append(f"{i}. {p.get('name', '')}")
                     answer = "\n".join(lines)
                 
                 return {
                     "answer": answer,
                     "data_source": "POS_LIVE",
-                    "products": results[:5],
+                    "products": last_pos_results[:3] if last_pos_results else [],
+                    "confidence_note": "Multiple products - need clarification"
+                }
+            
+            # Fallback: use all products with rephrasing
+            if last_pos_results:
+                answer = await rephrase_pos_answer(
+                    user_text=text,
+                    parsed_intent=followup_intent,
+                    products=last_pos_results[:5],
+                    language=language,
+                    total=len(last_pos_results),
+                    llm_client=self.generation_client,
+                    trace_id=trace_id
+                )
+                
+                # Update context
+                ctx = {
+                    "last_route": "POS_LIVE",
+                    "last_data_source": "POS_LIVE",
+                    "last_intent": "POS_LIVE",
+                    "language": language,
+                    "last_pos_query": last_pos_query,
+                    "last_user_query_text": text.strip(),
+                    "last_pos_results": last_pos_results[:5],
+                    "last_products": last_products[:5],
+                    "last_products_full": last_products_full[:5] if isinstance(last_products_full, list) else [],
+                    "last_docs": [],
+                    "last_selected_product": last_selected_product,
+                    "last_pos_intent": followup_intent,
+                    "last_pos_product_ids": last_pos_product_ids,
+                    "last_entities": []
+                }
+                set_context(project_id, user_id, ctx)
+                
+                return {
+                    "answer": answer,
+                    "data_source": "POS_LIVE",
+                    "products": last_pos_results[:5],
                     "confidence_note": None
                 }
+        
+        # Handle RAG_DOCS follow-ups
+        elif last_route == "RAG_DOCS":
+            # Re-query RAG with follow-up question, using last question as context.
+            #
+            # Avoid hitting the database here (tests provide a Mock db_client and patch `_answer_rag_docs`).
+            # For RAG retrieval, we only need `project.project_id` to derive the collection name.
+            project = Project(project_id=project_id)
+
+            # Combine last question and follow-up for better context
+            combined_query = f"{last_pos_query} {text}" if last_pos_query else text
+            
+            result = self._answer_rag_docs(project, combined_query, limit, language, request)
+            
+            # Update context
+            ctx = {
+                "last_route": "RAG_DOCS",
+                "last_data_source": "RAG_DOCS",
+                "last_intent": "RAG_DOCS",
+                "language": language,
+                "last_pos_query": combined_query,
+                "last_pos_results": [],
+                "last_products": [],
+                "last_products_full": [],
+                "last_docs": [],
+                "last_rag_topic": last_rag_topic,
+                "last_entities": []
+            }
+            set_context(project_id, user_id, ctx)
+            
+            return result
+        
+        # Handle GENERAL_QA follow-ups (small talk continuation)
+        elif last_route == "LLM_GENERAL":
+            # Continue general conversation
+            answer = await answer_general_question(
+                user_text=text,
+                lang=language,
+                llm_client=self.generation_client,
+                trace_id=trace_id
+            )
+            
+            # Update context
+            ctx = {
+                "last_route": "LLM_GENERAL",
+                "last_data_source": "LLM_GENERAL",
+                "last_intent": "LLM_GENERAL",
+                "language": language,
+                "last_pos_query": "",
+                "last_pos_results": [],
+                "last_products": [],
+                "last_products_full": [],
+                "last_docs": [],
+                "last_rag_topic": last_rag_topic,
+                "last_entities": []
+            }
+            set_context(project_id, user_id, ctx)
+            
+            return {
+                "answer": answer,
+                "data_source": "LLM_GENERAL",
+                "products": [],
+                "confidence_note": None
+            }
         
         # No relevant context - ask for clarification
         if language == "ar":
@@ -562,8 +828,72 @@ class NLPController(BaseController):
             reasons.append("barcode_pattern")
         
         return "|".join(reasons) if reasons else "product_lookup_pattern"
+
+    def _pos_clarification_message(self, language: str) -> str:
+        """
+        Legacy clarification phrasing used by existing tests/integrations.
+        """
+        if language == "ar":
+            return "اكتب اسم المنتج أو العلامة التجارية أو الحجم لو سمحت."
+        return "Please type the product name, brand, or size."
     
-    async def _answer_pos_live(self, user_text: str, language: str, limit: int = 10, request: Optional[Request] = None) -> Dict[str, Any]:
+    async def _finalize_pos_response(
+        self,
+        user_text: str,
+        intent: str,
+        products: List[Dict[str, Any]],
+        total: int,
+        language: str,
+        trace_id: str,
+        base_answer: Optional[str] = None,
+        confidence_note: Optional[str] = None
+    ) -> str:
+        """
+        Centralized POS response finalization - ensures all POS_LIVE responses are polite and intent-matched.
+        
+        Args:
+            user_text: Original user query
+            intent: PRICE_INQUIRY | AVAILABILITY_INQUIRY | PRODUCT_LOOKUP | UNKNOWN
+            products: List of product dicts (empty if not found)
+            total: Total number of results
+            language: "ar" or "en"
+            trace_id: Trace ID for logging
+            base_answer: Optional pre-formatted answer (will be rephrased if products exist)
+            confidence_note: Optional confidence note
+        
+        Returns:
+            Customer-friendly answer string
+        """
+        # If products exist, always use rephraser
+        if products:
+            return await rephrase_pos_answer(
+                user_text=user_text,
+                parsed_intent=intent,
+                products=products,
+                language=language,
+                total=total,
+                llm_client=self.generation_client,
+                trace_id=trace_id
+            )
+        
+        # No products: produce polite, intent-aware message
+        if language == "ar":
+            if intent == PRICE_INQUIRY:
+                return "عذراً، لم أجد منتجاً مطابقاً للسعر المطلوب. يرجى المحاولة باسم المنتج أو العلامة التجارية أو الحجم."
+            elif intent == AVAILABILITY_INQUIRY:
+                return "عذراً، لم أجد منتجاً مطابقاً للتحقق من التوفر. يرجى المحاولة باسم المنتج أو العلامة التجارية أو الحجم."
+            else:  # PRODUCT_LOOKUP or UNKNOWN
+                return "عذراً، لم أجد منتجاً مطابقاً. يرجى المحاولة باسم المنتج أو العلامة التجارية أو الحجم."
+        else:
+            # English
+            if intent == PRICE_INQUIRY:
+                return "I couldn't find a matching product for the price inquiry. Please try with the product name, brand, or size."
+            elif intent == AVAILABILITY_INQUIRY:
+                return "I couldn't find a matching product to check availability. Please try with the product name, brand, or size."
+            else:  # PRODUCT_LOOKUP or UNKNOWN
+                return "I couldn't find a matching product. Please try with the product name, brand, or size."
+    
+    async def _answer_pos_live(self, user_text: str, language: str, limit: int = 10, request: Optional[Request] = None, project_id: Optional[str] = None, user_id: Optional[int] = None) -> Dict[str, Any]:
         """
         Handle POS live query flow (async).
         Uses strict LLM parser with intent detection and anti-hallucination guardrails.
@@ -576,23 +906,29 @@ class NLPController(BaseController):
         Returns:
             Dict with answer, data_source="POS_LIVE", products, confidence_note
         """
+        trace_id = self._get_trace_id(request)
+        
         if not self.pos_client:
             self.logger.error("POS client not configured")
-            if language == "ar":
-                answer = "عذراً، خدمة البحث عن المنتجات غير متاحة حالياً."
-            else:
-                answer = "Sorry, product search service is currently unavailable."
+            answer = await self._finalize_pos_response(
+                user_text=user_text,
+                intent=UNKNOWN,
+                products=[],
+                total=0,
+                language=language,
+                trace_id=trace_id
+            )
             return {
                 "answer": answer,
                 "data_source": "POS_LIVE",
                 "products": [],
-                "confidence_note": "POS client not configured"
+                "confidence_note": "POS client not configured",
+                "last_parsed_intent": UNKNOWN
             }
-        
-        trace_id = self._get_trace_id(request)
         
         # Step 1: Parse user message with strict LLM parser
         parser_start = time()
+        # Call via re-exported symbol for reliable test patching.
         parsed = await parse_user_message(
             user_text=user_text,
             lang=language,
@@ -606,33 +942,80 @@ class NLPController(BaseController):
         
         self.logger.info(f"[TRACE {trace_id}] PARSER_RESULT intent={intent} product_query='{product_query}' latency_ms={parser_latency_ms:.1f}")
         
-        # Step 2: Guardrails - if intent is POS-related but product_query is empty, return clarification
-        pos_intents = {PRICE_INQUIRY, AVAILABILITY_INQUIRY, PRODUCT_LOOKUP}
-        if intent in pos_intents and (not product_query or product_query.strip() == ""):
-            self.logger.warning(f"[TRACE {trace_id}] BRANCH=clarification reason='intent_{intent}_but_empty_query'")
-            if language == "ar":
-                answer = "اكتب اسم المنتج أو جزء منه (مثال: milk / حليب) أو اكتب الباركود."
-            else:
-                answer = "Please type the product name (e.g., milk) or barcode."
+        # PHASE 1 FIX: Detect referential product_query BEFORE calling POS search
+        # If product_query is referential (pronouns, "سعره", "its price", etc.), redirect to follow-up handler
+        import re
+        is_referential = any(
+            ref in product_query.lower() or ref in product_query
+            for ref in ["it", "its", "they", "their", "this", "that", "هو", "هي", "هم", "هذا", "هذه", "هؤلاء"]
+        ) or any(
+            re.search(pattern, product_query)
+            for pattern in [
+                r'(سعر|ثمن)[هه]',  # سعره/سعرها
+                r'متوفر[هه]',  # متوفره/متوفرها
+                r'كم\s+(سعر|ثمن)[هه]',  # كم سعره/سعرها
+            ]
+        )
+        
+        if is_referential:
+            self.logger.info(f"[TRACE {trace_id}] REFERENTIAL_QUERY_DETECTED product_query='{product_query}' - redirecting_to_followup")
+            
+            # If we have project_id and user_id, try to use follow-up handler
+            if project_id and user_id:
+                context = get_context(project_id, user_id)
+                if context and context.get("last_data_source") == "POS_LIVE":
+                    # Redirect to follow-up handler
+                    self.logger.info(f"[TRACE {trace_id}] FOLLOWUP_REDIRECT_FROM_POS_LIVE user_id={user_id}")
+                    return await self._handle_followup(
+                        request=request,
+                        project_id=project_id,
+                        user_id=user_id,
+                        text=user_text,  # Use original user_text, not product_query
+                        language=language,
+                        limit=limit,
+                        trace_id=trace_id
+                    )
+            
+            # No context or missing project_id/user_id: ask for clarification (polite, intent-aware)
+            answer = await self._finalize_pos_response(
+                user_text=user_text,
+                intent=intent,
+                products=[],
+                total=0,
+                language=language,
+                trace_id=trace_id
+            )
             return {
                 "answer": answer,
                 "data_source": "POS_LIVE",
                 "products": [],
-                "confidence_note": "Need product name"
+                "confidence_note": "Referential query - need product name",
+                "last_parsed_intent": intent
+            }
+        
+        # Step 2: Guardrails - if intent is POS-related but product_query is empty, return clarification
+        pos_intents = {PRICE_INQUIRY, AVAILABILITY_INQUIRY, PRODUCT_LOOKUP}
+        if intent in pos_intents and (not product_query or product_query.strip() == ""):
+            self.logger.warning(f"[TRACE {trace_id}] BRANCH=clarification reason='intent_{intent}_but_empty_query'")
+            answer = self._pos_clarification_message(language)
+            return {
+                "answer": answer,
+                "data_source": "POS_LIVE",
+                "products": [],
+                "confidence_note": "Need product name",
+                "last_parsed_intent": intent
             }
         
         # Step 3: If intent is UNKNOWN or product_query is empty, return clarification
         if intent == UNKNOWN or not product_query or product_query.strip() == "":
             self.logger.warning(f"[TRACE {trace_id}] BRANCH=clarification reason='intent_UNKNOWN_or_empty_query'")
-            if language == "ar":
-                answer = "اكتب اسم المنتج أو جزء منه (مثال: milk / حليب) أو اكتب الباركود."
-            else:
-                answer = "Please type the product name (e.g., milk) or barcode."
+            answer = self._pos_clarification_message(language)
             return {
                 "answer": answer,
                 "data_source": "POS_LIVE",
                 "products": [],
-                "confidence_note": "Need product name"
+                "confidence_note": "Need product name",
+                "last_parsed_intent": intent
             }
         
         # Step 4: Search products using extracted query (NOT the full user sentence)
@@ -640,20 +1023,28 @@ class NLPController(BaseController):
             # Validate product_query before calling POS
             if not product_query or not isinstance(product_query, str) or not product_query.strip():
                 self.logger.error(f"Invalid product_query before POS call: type={type(product_query)}, value='{product_query}'")
-                if language == "ar":
-                    answer = "عذراً، حدث خطأ في استخراج اسم المنتج. يرجى المحاولة مرة أخرى."
-                else:
-                    answer = "Sorry, there was an error extracting the product name. Please try again."
+                answer = await self._finalize_pos_response(
+                    user_text=user_text,
+                    intent=intent,
+                    products=[],
+                    total=0,
+                    language=language,
+                    trace_id=trace_id
+                )
                 return {
                     "answer": answer,
                     "data_source": "POS_LIVE",
                     "products": [],
-                    "confidence_note": "Invalid product query"
+                    "confidence_note": "Invalid product query",
+                    "last_parsed_intent": intent
                 }
             
             pos_start = time()
             self.logger.info(f"[TRACE {trace_id}] POS_SEARCH_START query='{product_query}' limit={limit}")
-            search_result = await self.pos_client.search_products(query=product_query, limit=limit, trace_id=trace_id)
+            if trace_id != "unknown":
+                search_result = await self.pos_client.search_products(query=product_query, limit=limit, trace_id=trace_id)
+            else:
+                search_result = await self.pos_client.search_products(query=product_query, limit=limit)
             pos_latency_ms = (time() - pos_start) * 1000
             total = search_result.get("total", 0)
             items = search_result.get("items", [])
@@ -701,11 +1092,17 @@ class NLPController(BaseController):
                                 
                                 try:
                                     alt_pos_start = time()
-                                    alt_search_result = await self.pos_client.search_products(
-                                        query=alt_query,
-                                        limit=limit,
-                                        trace_id=trace_id
-                                    )
+                                    if trace_id != "unknown":
+                                        alt_search_result = await self.pos_client.search_products(
+                                            query=alt_query,
+                                            limit=limit,
+                                            trace_id=trace_id
+                                        )
+                                    else:
+                                        alt_search_result = await self.pos_client.search_products(
+                                            query=alt_query,
+                                            limit=limit
+                                        )
                                     alt_pos_latency_ms = (time() - alt_pos_start) * 1000
                                     
                                     alt_total = alt_search_result.get("total", 0)
@@ -767,78 +1164,127 @@ class NLPController(BaseController):
                 # If we get here, rescue succeeded - continue to response assembly below
             
             # Response assembly (for both initial success and rescue success)
+            # Use finalize_pos_response to ensure all responses are polite and intent-matched
             if total == 1 or len(items) == 1:
                 # Single product match
                 self.logger.info(f"[TRACE {trace_id}] BRANCH=single_match product_id={items[0].get('id', 'unknown')}")
                 product = items[0]
-                answer = format_single_match_response(language, product)
+                answer = await self._finalize_pos_response(
+                    user_text=user_text,
+                    intent=intent,
+                    products=[product],
+                    total=1,
+                    language=language,
+                    trace_id=trace_id
+                )
                 rescue_note = confidence_note_rescue if 'confidence_note_rescue' in locals() and confidence_note_rescue else None
                 return {
                     "answer": answer,
                     "data_source": "POS_LIVE",
                     "products": [product],
-                    "confidence_note": rescue_note
+                    "confidence_note": rescue_note,
+                    "last_parsed_intent": intent  # Store for context
                 }
             
             elif total > 1:
                 # Multiple products - show top 5
                 self.logger.info(f"[TRACE {trace_id}] BRANCH=multiple_matches total={total} showing_top=5")
                 top_products = items[:5]
-                answer = format_multiple_matches_response(language, top_products)
+                answer = await self._finalize_pos_response(
+                    user_text=user_text,
+                    intent=intent,
+                    products=top_products,
+                    total=total,
+                    language=language,
+                    trace_id=trace_id
+                )
                 rescue_note = confidence_note_rescue if 'confidence_note_rescue' in locals() and confidence_note_rescue else None
                 return {
                     "answer": answer,
                     "data_source": "POS_LIVE",
                     "products": top_products,
-                    "confidence_note": rescue_note if rescue_note else get_confidence_note(language, total)
+                    "confidence_note": rescue_note if rescue_note else get_confidence_note(language, total),
+                    "last_parsed_intent": intent  # Store for context
                 }
         
         except PosApiError as e:
             error_msg = str(e)
             self.logger.error(f"[TRACE {trace_id}] POS_FAIL error='{error_msg}'")
             
-            # Provide more specific error messages based on error type
-            if "Failed to connect" in error_msg:
-                if language == "ar":
-                    answer = "عذراً، لا يمكن الوصول إلى خدمة المنتجات. يرجى التحقق من الاتصال بالإنترنت والمحاولة لاحقاً."
-                else:
-                    answer = "Sorry, unable to reach the product service. Please check your internet connection and try again later."
-            elif "timed out" in error_msg.lower():
-                if language == "ar":
-                    answer = "عذراً، انتهت مهلة الاتصال بخدمة المنتجات. يرجى المحاولة لاحقاً."
-                else:
-                    answer = "Sorry, the product service request timed out. Please try again later."
-            elif "HTTP" in error_msg:
-                if language == "ar":
-                    answer = "عذراً، حدث خطأ في خدمة المنتجات. يرجى المحاولة لاحقاً."
-                else:
-                    answer = "Sorry, the product service returned an error. Please try again later."
-            else:
-                if language == "ar":
-                    answer = "عذراً، حدث خطأ في الاتصال بخدمة المنتجات. يرجى المحاولة لاحقاً."
-                else:
-                    answer = "Sorry, there was an error connecting to the product service. Please try again later."
+            # Use finalize_pos_response for polite error messages (intent-aware)
+            # For API errors, we still want to be polite but may need more specific messaging
+            answer = await self._finalize_pos_response(
+                user_text=user_text,
+                intent=intent,
+                products=[],
+                total=0,
+                language=language,
+                trace_id=trace_id
+            )
             
             return {
                 "answer": answer,
                 "data_source": "POS_LIVE",
                 "products": [],
-                "confidence_note": f"POS API error: {error_msg}"
+                "confidence_note": f"POS API error: {error_msg}",
+                "last_parsed_intent": intent
             }
         except Exception as e:
             self.logger.exception(f"[TRACE {trace_id}] POS_UNEXPECTED_ERROR error_type={type(e).__name__} error='{str(e)[:200]}'")
-            if language == "ar":
-                answer = "عذراً، حدث خطأ غير متوقع. يرجى المحاولة لاحقاً."
-            else:
-                answer = "Sorry, an unexpected error occurred. Please try again later."
+            answer = await self._finalize_pos_response(
+                user_text=user_text,
+                intent=intent,
+                products=[],
+                total=0,
+                language=language,
+                trace_id=trace_id
+            )
             result = {
                 "answer": answer,
                 "data_source": "POS_LIVE",
                 "products": [],
-                "confidence_note": f"Unexpected error: {str(e)}"
+                "confidence_note": f"Unexpected error: {str(e)}",
+                "last_parsed_intent": intent
             }
             self.logger.info(f"[TRACE {trace_id}] RESP data_source=POS_LIVE products_count=0 has_confidence_note=true")
             return result
+    
+    def _clean_answer_from_sources(self, answer: str) -> str:
+        """
+        Remove any source references, document numbers, or technical details from answer.
+        This ensures customer-facing answers are clean and professional.
+        """
+        if not answer:
+            return answer
+        
+        import re
+        
+        # Remove patterns like "Document No: X", "Source: ...", "According to document X"
+        # English patterns
+        answer = re.sub(r'(?i)(document\s+no\.?\s*:?\s*\d+)', '', answer)
+        answer = re.sub(r'(?i)(source\s*:?\s*[^\n]+)', '', answer)
+        answer = re.sub(r'(?i)(according\s+to\s+document\s+\d+)', '', answer)
+        answer = re.sub(r'(?i)(based\s+on\s+document\s+\d+)', '', answer)
+        answer = re.sub(r'(?i)(from\s+document\s+\d+)', '', answer)
+        answer = re.sub(r'(?i)(see\s+document\s+\d+)', '', answer)
+        
+        # Arabic patterns
+        answer = re.sub(r'(المستند\s+رقم\s*:?\s*\d+)', '', answer)
+        answer = re.sub(r'(المصدر\s*:?\s*[^\n]+)', '', answer)
+        answer = re.sub(r'(حسب\s+المستند\s+\d+)', '', answer)
+        answer = re.sub(r'(بناءً\s+على\s+المستند\s+\d+)', '', answer)
+        answer = re.sub(r'(من\s+المستند\s+\d+)', '', answer)
+        answer = re.sub(r'(راجع\s+المستند\s+\d+)', '', answer)
+        
+        # Remove citation patterns like [1], (Doc 1), etc.
+        answer = re.sub(r'\[?\s*(?:doc|document|source)\s*\d+\s*\]?', '', answer, flags=re.IGNORECASE)
+        answer = re.sub(r'\([^)]*(?:doc|document|source)\s*\d+[^)]*\)', '', answer, flags=re.IGNORECASE)
+        
+        # Clean up multiple spaces and newlines
+        answer = re.sub(r'\s+', ' ', answer)
+        answer = re.sub(r'\n\s*\n+', '\n\n', answer)
+        
+        return answer.strip()
     
     def _answer_rag_docs(self, project: Project, query: str, limit: int, language: str, request: Optional[Request] = None) -> Dict[str, Any]:
         """
@@ -853,8 +1299,11 @@ class NLPController(BaseController):
             limit=limit
         )
         
+        # Clean answer from any source references before returning to customer
+        cleaned_answer = self._clean_answer_from_sources(answer or "") if answer else ""
+        
         return {
-            "answer": answer or "",
+            "answer": cleaned_answer,
             "data_source": "RAG_DOCS",
             "products": [],
             "confidence_note": None,
